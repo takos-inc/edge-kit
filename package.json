@@ -1,0 +1,75 @@
+{
+  "name": "@takos-inc/edge-kit",
+  "version": "0.1.0",
+  "description": "Zero-dependency Pure Web Standard TypeScript SDK for Takoform Edge 1.0.0, Takosumi v2.6 Interface OAuth, and Streamable-HTTP MCP (2025-11-25).",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "keywords": [
+    "takoform",
+    "takosumi",
+    "edge",
+    "mcp",
+    "sqlite",
+    "d1",
+    "r2",
+    "object-bucket",
+    "oauth",
+    "web-standards",
+    "cloudflare-workers"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/takos-inc/edge-kit.git"
+  },
+  "homepage": "https://github.com/takos-inc/edge-kit#readme",
+  "bugs": {
+    "url": "https://github.com/takos-inc/edge-kit/issues"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./sqlite": {
+      "types": "./dist/sqlite.d.ts",
+      "import": "./dist/sqlite.js"
+    },
+    "./bucket": {
+      "types": "./dist/bucket.d.ts",
+      "import": "./dist/bucket.js"
+    },
+    "./auth": {
+      "types": "./dist/auth.d.ts",
+      "import": "./dist/auth.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/mcp.js"
+    },
+    "./http": {
+      "types": "./dist/http.d.ts",
+      "import": "./dist/http.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
+    }
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "scripts": {
+    "fmt": "biome check --write .",
+    "fmt:check": "biome check .",
+    "build": "bun scripts/build.ts",
+    "prepack": "bun run build",
+    "typecheck": "tsc -p tsconfig.runtime.json --noEmit && tsc -p tsconfig.json --noEmit",
+    "test": "bun test",
+    "check:bundle": "bun scripts/verify-bundle.ts",
+    "check": "bun run fmt:check && bun run build && bun run typecheck && bun run check:bundle && bun run test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.8.2"
+  }
+}
