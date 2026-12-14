@@ -6,6 +6,7 @@ import {
   createEdgeSqliteClient,
   decodeSqlBlob,
   encodeSqlBlob,
+  hasLoneSurrogate,
   hasReturningClause,
   isEdgeSqliteBinding,
   normalizeEdgeSqlParams,
@@ -78,6 +79,44 @@ describe("EdgeSqlValue normalization, BLOB encoding & SQL lexer", () => {
     expect(() => validateSqlText("   ")).toThrow(EdgeSqlError);
     expect(() => validateSqlText("SELECT '\uD800'")).toThrow(TypeError);
     expect(() => validateSqlText(123)).toThrow(TypeError);
+  });
+
+  test("hasLoneSurrogate preserves exact surrogate semantics with ASCII/BMP fast-path", () => {
+    // Valid strings: empty, ASCII, BMP non-ASCII, valid astral surrogate pairs
+    for (const valid of [
+      "",
+      "plain ascii 1234567890+/",
+      "日本語テスト café naïve résumé",
+      "😀",
+      "𠮷野家",
+      "prefix 😀 middle 𠮷 suffix 🚀",
+      "\uD800\uDC00",
+      "\uDBFF\uDFFF",
+      "A".repeat(1_000_000),
+    ]) {
+      expect(hasLoneSurrogate(valid)).toBe(false);
+    }
+
+    // Invalid strings containing any lone high or lone low surrogate
+    for (const invalid of [
+      "\uD800",
+      "\uDBFF",
+      "\uDC00",
+      "\uDFFF",
+      "\uDC00\uD800",
+      "\uD800\uD83D\uDE00",
+      "\uD83D\uDE00\uDC00",
+      `${"A".repeat(100_000)}\uD800`,
+      `${"日本語".repeat(10_000)}\uDC00`,
+      `😀${"x".repeat(1000)}\uDBFF`,
+    ]) {
+      expect(hasLoneSurrogate(invalid)).toBe(true);
+    }
+
+    // Surrogate checks must not retain large strings in legacy global RegExp.input
+    /(?:)/.test("");
+    expect(hasLoneSurrogate(`${"A".repeat(100_000)}😀`)).toBe(false);
+    expect(RegExp.input).toBe("");
   });
 
   test("enforces dense param arrays and max 100 bound parameters", () => {

@@ -252,6 +252,29 @@ for (const runtime of ["edge-v1", "r2"] as const) {
       // Own contentLength: undefined -> TypeError per ObjectBucket 1.0.0 §6
       await expect(client.put("k", "x", { contentLength: undefined })).rejects.toThrow(TypeError);
 
+      // Delimiter code-point length boundary: empty rejects; 16 astral emoji (32 UTF-16 units) passes, 17 rejects
+      await expect(client.list({ delimiter: "" })).rejects.toThrow(TypeError);
+      await expect(client.list({ delimiter: "😀".repeat(16) })).resolves.toMatchObject({
+        objects: [],
+      });
+      expect(RegExp.input).toBe("");
+      await expect(client.list({ delimiter: "😀".repeat(17) })).rejects.toThrow(TypeError);
+      await expect(client.list({ delimiter: "あ".repeat(16) })).resolves.toMatchObject({
+        objects: [],
+      });
+      await expect(client.list({ delimiter: "あ".repeat(17) })).rejects.toThrow(TypeError);
+      await expect(client.list({ delimiter: "\uD800".repeat(16) })).resolves.toMatchObject({
+        objects: [],
+      });
+      await expect(client.list({ delimiter: "\uD800".repeat(17) })).rejects.toThrow(TypeError);
+      // "\uDC00\uD800".repeat(15) has 1 lone low + 14 valid pairs + 1 lone high = 16 code points
+      await expect(client.list({ delimiter: "\uDC00\uD800".repeat(15) })).resolves.toMatchObject({
+        objects: [],
+      });
+      await expect(client.list({ delimiter: "\uDC00\uD800".repeat(16) })).rejects.toThrow(
+        TypeError,
+      );
+
       await expect(client.put("", "x")).rejects.toThrow(EdgeBucketError);
       await expect(client.put("a".repeat(980), "x")).rejects.toThrow(EdgeBucketError);
 

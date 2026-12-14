@@ -147,11 +147,25 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+// Feature-detect ES2024 String.prototype.isWellFormed() for native lone-surrogate
+// checking without touching legacy RegExp static state; fall back to a code-unit
+// surrogate scan (intentionally omitting /u) on ES2022/ES2023 runtimes.
+const nativeIsWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
+const SURROGATE_CODE_UNIT_RE = /[\uD800-\uDFFF]/;
+const RESET_REGEXP_STATICS_RE = /(?:)/;
+
 /**
  * Checks whether a UTF-16 string contains any unpaired (lone) surrogate code unit.
  */
 export function hasLoneSurrogate(str: string): boolean {
-  for (let i = 0; i < str.length; i++) {
+  if (typeof nativeIsWellFormed === "function") {
+    return !nativeIsWellFormed.call(str);
+  }
+  const match = SURROGATE_CODE_UNIT_RE.exec(str);
+  if (match === null) return false;
+  const firstIndex = match.index;
+  RESET_REGEXP_STATICS_RE.test("");
+  for (let i = firstIndex; i < str.length; i++) {
     const code = str.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
       const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
