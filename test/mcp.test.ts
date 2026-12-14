@@ -100,6 +100,153 @@ describe("MCP runtime JSON Schema validator & result builders", () => {
     );
   });
 
+  test("enforces exact Unicode code-point minLength/maxLength across ASCII, BMP, astral pairs, and lone surrogates", () => {
+    // Helper verifying exact code-point length by asserting both exact pass and ±1 failure boundaries
+    const expectExactLength = (value: string, expectedLen: number) => {
+      expect(
+        validateJsonSchema(value, {
+          type: "string",
+          minLength: expectedLen,
+          maxLength: expectedLen,
+        }),
+      ).toBeNull();
+      expect(
+        validateJsonSchema(value, {
+          type: "string",
+          minLength: expectedLen + 1,
+        }),
+      ).toContain(`length >= ${expectedLen + 1}`);
+      if (expectedLen > 0) {
+        expect(
+          validateJsonSchema(value, {
+            type: "string",
+            maxLength: expectedLen - 1,
+          }),
+        ).toContain(`length <= ${expectedLen - 1}`);
+      }
+    };
+
+    // Pure ASCII & empty string
+    expectExactLength("", 0);
+    expectExactLength("a", 1);
+    expectExactLength("hello-world_123+/=", 18);
+
+    // BMP non-ASCII (Japanese, accented Latin, symbols)
+    expectExactLength("日本語テスト", 6);
+    expectExactLength("café naïve résumé", 17);
+    expectExactLength("αβγδε€£¥", 8);
+
+    // Astral / emoji surrogate pairs (2 UTF-16 code units = 1 Unicode scalar)
+    expectExactLength("😀", 1);
+    expectExactLength("𠮷", 1);
+    expectExactLength("𠮷野家", 3);
+    expectExactLength("😀a", 2);
+    expectExactLength("a😀", 2);
+    expectExactLength("😀😀", 2);
+    expectExactLength("ASCII+日本語+😀𠮷🚀", 13);
+
+    // Lone high/low surrogates count as 1 unit each (matching JS String iteration semantics)
+    expectExactLength("\uD800", 1);
+    expectExactLength("\uDBFF", 1);
+    expectExactLength("\uDC00", 1);
+    expectExactLength("\uDFFF", 1);
+    expectExactLength("\uD800\uDC00", 1); // valid surrogate pair (U+10000)
+    expectExactLength("\uDC00\uD800", 2); // reversed: two lone surrogates
+    expectExactLength("\uD800\uD83D\uDE00", 2); // lone high + valid pair 😀
+    expectExactLength("\uD83D\uDE00\uDC00", 2); // valid pair 😀 + lone low
+    expectExactLength("\uD800\uD800", 2); // consecutive lone highs
+    expectExactLength("\uDC00\uDC00", 2); // consecutive lone lows
+
+    // Boundary edge cases: zero limits, non-finite/negative/fractional bounds, and minLength precedence
+    expect(validateJsonSchema("", { type: "string", minLength: 0, maxLength: 0 })).toBeNull();
+    expect(validateJsonSchema("😀", { type: "string", minLength: 0, maxLength: 0 })).toContain(
+      "length <= 0",
+    );
+    expect(validateJsonSchema("😀", { type: "string", minLength: 2, maxLength: 5 })).toContain(
+      "length >= 2",
+    );
+    expect(validateJsonSchema("😀😀😀", { type: "string", minLength: 5, maxLength: 2 })).toContain(
+      "length >= 5",
+    );
+    expect(validateJsonSchema("123456", { type: "string", minLength: 5, maxLength: 2 })).toContain(
+      "length <= 2",
+    );
+    expect(validateJsonSchema("any-string", { type: "string" })).toBeNull();
+
+    // Non-finite, negative, and fractional bounds preserve exact JS comparison semantics
+    for (const [value, bounds, expectedSubstr] of [
+      ["", { minLength: -1, maxLength: Number.POSITIVE_INFINITY }, null],
+      ["😀", { minLength: Number.NEGATIVE_INFINITY, maxLength: -1 }, "length <= -1"],
+      ["😀", { minLength: Number.POSITIVE_INFINITY }, "length >= Infinity"],
+      ["😀", { minLength: Number.NaN, maxLength: Number.NaN }, null],
+      ["😀", { minLength: 1.5 }, "length >= 1.5"],
+      ["😀a", { minLength: 1.5, maxLength: 2.5 }, null],
+      ["😀ab", { maxLength: 2.5 }, "length <= 2.5"],
+      ["😀", { minLength: 1.5, maxLength: 0.5 }, "length >= 1.5"],
+    ] as const) {
+      const err = validateJsonSchema(value, { type: "string", ...bounds });
+      if (expectedSubstr === null) {
+        expect(err).toBeNull();
+      } else {
+        expect(err).toContain(expectedSubstr);
+      }
+    }
+
+    // Accessor order: maxLength getter MUST NOT be evaluated when minLength already fails
+    let maxGetterCalled = false;
+    const accessorSchema = {
+      type: "string" as const,
+      minLength: 5,
+      get maxLength(): number {
+        maxGetterCalled = true;
+        return 10;
+      },
+    };
+    expect(validateJsonSchema("abc", accessorSchema)).toContain("length >= 5");
+    expect(maxGetterCalled).toBe(false);
+    expect(validateJsonSchema("😀😀", accessorSchema)).toContain("length >= 5");
+    expect(maxGetterCalled).toBe(false);
+  });
+
+  test("validates 10 MiB base64 strings accurately without retaining large inputs in RegExp.input", () => {
+    const chunk = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const tenMiB = 10 * 1024 * 1024;
+    const base64TenMiB = chunk.repeat(Math.ceil(tenMiB / chunk.length)).slice(0, tenMiB);
+    expect(base64TenMiB.length).toBe(tenMiB);
+
+    // Realistic upload bounds & unbounded strings (UTF-16 length fast-path)
+    expect(
+      validateJsonSchema(base64TenMiB, { type: "string", minLength: 1, maxLength: 14_000_000 }),
+    ).toBeNull();
+    expect(validateJsonSchema(base64TenMiB, { type: "string" })).toBeNull();
+
+    // Exact boundary forcing codePointLength() scan on 10 MiB ASCII base64
+    expect(
+      validateJsonSchema(base64TenMiB, {
+        type: "string",
+        minLength: tenMiB,
+        maxLength: tenMiB,
+      }),
+    ).toBeNull();
+    expect(
+      validateJsonSchema(base64TenMiB, {
+        type: "string",
+        maxLength: tenMiB - 1,
+      }),
+    ).toContain(`length <= ${tenMiB - 1}`);
+
+    // Surrogate-containing strings MUST NOT be retained in legacy global RegExp.input
+    const largeMixed = `${"a".repeat(100_000)}😀`;
+    expect(
+      validateJsonSchema(largeMixed, {
+        type: "string",
+        minLength: 100_001,
+        maxLength: 100_001,
+      }),
+    ).toBeNull();
+    expect(RegExp.input).toBe("");
+  });
+
   test("toolText, toolJson, and toolError conform to MCP 2025-11-25 CallToolResult", () => {
     expect(toolText("hi")).toEqual({ content: [{ type: "text", text: "hi" }] });
     expect(toolError("boom")).toEqual({

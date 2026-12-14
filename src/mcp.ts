@@ -192,10 +192,30 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+// Intentionally omits the /u flag to match UTF-16 surrogate pairs at the code-unit level:
+// avoids per-character JS string iteration by skipping flat 1-byte Latin-1 strings on V8/workerd
+// and using native regex scanning on BMP/JSC strings before surrogate-pair subtraction.
+const SURROGATE_PAIR_RE = /[\uD800-\uDBFF][\uDC00-\uDFFF]/;
+const RESET_REGEXP_STATICS_RE = /(?:)/;
+
 function codePointLength(str: string): number {
-  let count = 0;
-  for (const _ of str) count++;
-  return count;
+  const match = SURROGATE_PAIR_RE.exec(str);
+  if (match === null) return str.length;
+  const firstIndex = match.index;
+  // Clear legacy RegExp.input so large matched strings are not retained across calls.
+  RESET_REGEXP_STATICS_RE.test("");
+  let pairs = 1;
+  for (let i = firstIndex + 2; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        pairs++;
+        i++;
+      }
+    }
+  }
+  return str.length - pairs;
 }
 
 function formatPath(path: string, key: string): string {
@@ -299,12 +319,35 @@ export function validateJsonSchema(
   }
 
   if (typeof value === "string") {
-    const len = codePointLength(value);
-    if (schema.minLength !== undefined && len < schema.minLength) {
-      return `${label} must have length >= ${schema.minLength}`;
+    // Every JS string iteration element occupies 1 or 2 UTF-16 code units, so:
+    // Math.ceil(value.length / 2) <= codePointLength(value) <= value.length.
+    // Evaluate minLength before reading maxLength to preserve minLength-first check order.
+    const utf16Len = value.length;
+    const minBound = Math.ceil(utf16Len / 2);
+    let cachedLen: number | undefined;
+
+    const minLen = schema.minLength;
+    if (minLen !== undefined) {
+      if (utf16Len < minLen) {
+        return `${label} must have length >= ${minLen}`;
+      }
+      if (!(minBound >= minLen)) {
+        cachedLen = codePointLength(value);
+        if (cachedLen < minLen) {
+          return `${label} must have length >= ${minLen}`;
+        }
+      }
     }
-    if (schema.maxLength !== undefined && len > schema.maxLength) {
-      return `${label} must have length <= ${schema.maxLength}`;
+
+    const maxLen = schema.maxLength;
+    if (maxLen !== undefined && !(utf16Len <= maxLen)) {
+      if (minBound > maxLen) {
+        return `${label} must have length <= ${maxLen}`;
+      }
+      const len = cachedLen ?? codePointLength(value);
+      if (len > maxLen) {
+        return `${label} must have length <= ${maxLen}`;
+      }
     }
   }
 

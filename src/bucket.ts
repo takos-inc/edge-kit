@@ -259,10 +259,29 @@ function assertClosedOptions(
   }
 }
 
+// Intentionally omits the /u flag to match UTF-16 surrogate pairs at the code-unit level:
+// avoids per-character JS iteration via native regex scanning (and skips flat 1-byte strings on V8/workerd).
+const SURROGATE_PAIR_RE = /[\uD800-\uDBFF][\uDC00-\uDFFF]/;
+const RESET_REGEXP_STATICS_RE = /(?:)/;
+
 function codePointLength(str: string): number {
-  let count = 0;
-  for (const _ of str) count++;
-  return count;
+  const match = SURROGATE_PAIR_RE.exec(str);
+  if (match === null) return str.length;
+  const firstIndex = match.index;
+  // Clear legacy RegExp.input so large matched strings are not retained across calls.
+  RESET_REGEXP_STATICS_RE.test("");
+  let pairs = 1;
+  for (let i = firstIndex + 2; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        pairs++;
+        i++;
+      }
+    }
+  }
+  return str.length - pairs;
 }
 
 function validateKey(key: string): string {
@@ -288,8 +307,14 @@ function validateBoundedString(
   if (typeof value !== "string") {
     throw new TypeError(`${name} must be a string`);
   }
-  const len = codePointLength(value);
-  if ((!allowEmpty && len === 0) || len > maxCodePoints) {
+  const utf16Len = value.length;
+  if (!allowEmpty && utf16Len === 0) {
+    throw new TypeError(`${name} length must be 1..${maxCodePoints}`);
+  }
+  if (utf16Len <= maxCodePoints) {
+    return value;
+  }
+  if (Math.ceil(utf16Len / 2) > maxCodePoints || codePointLength(value) > maxCodePoints) {
     throw new TypeError(`${name} length must be ${allowEmpty ? 0 : 1}..${maxCodePoints}`);
   }
   return value;
