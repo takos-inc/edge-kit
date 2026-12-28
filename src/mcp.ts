@@ -161,9 +161,13 @@ export interface McpHandlerOptions<TAuth = unknown> {
   ) => Promise<McpAuthorizeResult<TAuth>> | McpAuthorizeResult<TAuth>;
   /** Explicit opt-in to run without an `authorize` callback. Defaults to `false`. */
   readonly allowUnauthenticated?: boolean;
-  /** Canonical app URL used for Origin checks and `ctx.origin`. */
+  /** Canonical app URL (`http://` or `https://`) trusted for Origin checks and `ctx.origin`. */
   readonly canonicalAppUrl?: string;
-  /** Additional allowed `Origin` header values (DNS rebinding guard). */
+  /**
+   * Additional trusted `Origin` values (`http://` or `https://` origins) for the DNS rebinding guard.
+   * When neither `canonicalAppUrl` nor `allowedOrigins` is configured, requests bearing an `Origin`
+   * header fail closed with HTTP 403 unless `validateOrigin` overrides this behavior.
+   */
   readonly allowedOrigins?: readonly string[];
   /** Custom `Origin` validation hook, or `false` to disable Origin checks. */
   readonly validateOrigin?: boolean | ((origin: string, request: Request) => boolean);
@@ -498,6 +502,39 @@ function jsonRpcError(
   return mcpJsonResponse(payload, protocolVersion, status);
 }
 
+function parseTrustedOrigin(raw: string, optionName: string, allowPath: boolean): string {
+  if (typeof raw !== "string") {
+    throw new TypeError(`${optionName} must be a valid http:// or https:// URL`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new TypeError(`${optionName} must be a valid http:// or https:// URL`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new TypeError(`${optionName} must be a valid http:// or https:// URL`);
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin === "null") {
+    throw new TypeError(`${optionName} must use http:// or https:// protocol`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new TypeError(`${optionName} must not include credentials`);
+  }
+  if (
+    !allowPath &&
+    (parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== "" ||
+      trimmed.includes("?") ||
+      trimmed.includes("#"))
+  ) {
+    throw new TypeError(`${optionName} entries must be origins without path, query, or hash`);
+  }
+  return parsed.origin;
+}
+
 /**
  * Creates a stateless Streamable-HTTP MCP (2025-11-25) request handler.
  */
@@ -545,24 +582,32 @@ export function createMcpHandler<TAuth = unknown>(
     toolMap.set(tool.name, tool);
   }
 
-  const allowedOriginSet = new Set<string>(options.allowedOrigins ?? []);
+  const pinnedCanonicalOrigin =
+    options.canonicalAppUrl !== undefined
+      ? parseTrustedOrigin(options.canonicalAppUrl, "canonicalAppUrl", true)
+      : undefined;
+
+  const trustedOriginSet = new Set<string>();
+  if (pinnedCanonicalOrigin !== undefined) {
+    trustedOriginSet.add(pinnedCanonicalOrigin);
+  }
+  if (options.allowedOrigins !== undefined) {
+    if (!Array.isArray(options.allowedOrigins)) {
+      throw new TypeError("allowedOrigins must be an array of http:// or https:// origins");
+    }
+    for (const origin of options.allowedOrigins) {
+      trustedOriginSet.add(parseTrustedOrigin(origin, "allowedOrigins", false));
+    }
+  }
 
   return async function handleMcpRequest(request: Request): Promise<Response> {
-    const canonicalOrigin = getCanonicalOrigin(request, options.canonicalAppUrl);
-
-    // 1. DNS rebinding protection via Origin header validation
+    // 1. DNS rebinding protection via strict Origin header allowlist validation
     const originHeader = request.headers.get("Origin");
-    if (originHeader && options.validateOrigin !== false) {
-      let originAllowed: boolean;
-      if (typeof options.validateOrigin === "function") {
-        originAllowed = options.validateOrigin(originHeader, request);
-      } else {
-        const reqOrigin = new URL(request.url).origin;
-        originAllowed =
-          originHeader === reqOrigin ||
-          originHeader === canonicalOrigin ||
-          allowedOriginSet.has(originHeader);
-      }
+    if (originHeader !== null && options.validateOrigin !== false) {
+      const originAllowed =
+        typeof options.validateOrigin === "function"
+          ? options.validateOrigin(originHeader, request)
+          : trustedOriginSet.has(originHeader);
       if (!originAllowed) {
         return jsonResponse({ error: "Cross-origin MCP request rejected" }, 403, {
           "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
@@ -861,7 +906,7 @@ export function createMcpHandler<TAuth = unknown>(
       try {
         const result = await tool.handler(args, {
           request,
-          origin: canonicalOrigin,
+          origin: pinnedCanonicalOrigin ?? getCanonicalOrigin(request),
           auth: authContext,
         });
         return mcpJsonResponse({ jsonrpc: "2.0", id, result }, activeVersion);

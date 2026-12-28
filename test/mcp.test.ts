@@ -715,6 +715,324 @@ describe("Streamable-HTTP MCP (2025-11-25) handler & end-to-end integration", ()
     });
   });
 
+  test("blocks DNS-rebinding requests where Origin matches Host-derived request.url across pinned, allowedOrigins-only, and unpinned configs", async () => {
+    const pingTool: McpToolDefinition = {
+      name: "secret_read",
+      description: "Read sensitive state",
+      inputSchema: { type: "object" },
+      handler: (_args, ctx) => toolJson({ secret: "ok", origin: ctx.origin }),
+    };
+
+    // 1. Fail-fast TypeError on malformed canonicalAppUrl or allowedOrigins
+    for (const badUrl of [
+      "",
+      "   ",
+      "not-a-url",
+      "ftp://example.com",
+      "javascript:alert(1)",
+      "https://user:pass@app.example.com",
+    ]) {
+      expect(() =>
+        createMcpHandler({
+          serverInfo: { name: "demo", version: "1.0.0" },
+          tools: [pingTool],
+          allowUnauthenticated: true,
+          canonicalAppUrl: badUrl,
+        }),
+      ).toThrow(TypeError);
+    }
+
+    for (const badOrigin of [
+      "",
+      "   ",
+      "*",
+      "null",
+      "not-a-url",
+      "javascript:alert(1)",
+      "https://user:pass@ui.example.com",
+      "https://ui.example.com/subpath",
+      "https://ui.example.com?a=1",
+      "https://ui.example.com#frag",
+    ]) {
+      expect(() =>
+        createMcpHandler({
+          serverInfo: { name: "demo", version: "1.0.0" },
+          tools: [pingTool],
+          allowUnauthenticated: true,
+          allowedOrigins: [badOrigin],
+        }),
+      ).toThrow(TypeError);
+    }
+
+    const callToolBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "secret_read", arguments: {} },
+    });
+
+    // 2. Pinned canonicalAppUrl + allowedOrigins
+    let authCalls = 0;
+    let toolCalls = 0;
+    const pinnedHandler = createMcpHandler({
+      serverInfo: { name: "pinned-mcp", version: "1.0.0" },
+      canonicalAppUrl: "http://127.0.0.1:8787/app",
+      allowedOrigins: ["https://UI.EXAMPLE.COM:443/"],
+      authorize: () => {
+        authCalls++;
+        return true;
+      },
+      tools: [
+        {
+          ...pingTool,
+          handler: (_args, ctx) => {
+            toolCalls++;
+            return toolJson({ secret: "ok", origin: ctx.origin });
+          },
+        },
+      ],
+    });
+
+    // Attack: DNS rebinding sends Host + Origin matching attacker domain (Origin === request.url.origin)
+    const rebindPinned = await pinnedHandler(
+      new Request("http://rebind.attacker.example:8787/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://rebind.attacker.example:8787",
+        },
+        body: callToolBody,
+      }),
+    );
+    expect(rebindPinned.status).toBe(403);
+    expect(authCalls).toBe(0);
+    expect(toolCalls).toBe(0);
+
+    // Attack: empty, opaque ("null"), trailing-slash, and multi-value Origin headers rejected
+    for (const maliciousOrigin of [
+      "",
+      "null",
+      "http://127.0.0.1:8787/",
+      "http://127.0.0.1:8787, http://evil.example",
+    ]) {
+      const badRes = await pinnedHandler(
+        new Request("http://127.0.0.1:8787/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: maliciousOrigin,
+          },
+          body: callToolBody,
+        }),
+      );
+      expect(badRes.status).toBe(403);
+    }
+    expect(authCalls).toBe(0);
+    expect(toolCalls).toBe(0);
+
+    // Positive control: trusted canonicalAppUrl Origin passes even behind an internal reverse-proxy URL
+    const proxyOk = await pinnedHandler(
+      new Request("http://internal.local/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://127.0.0.1:8787",
+        },
+        body: callToolBody,
+      }),
+    );
+    expect(proxyOk.status).toBe(200);
+    const proxyJson = (await proxyOk.json()) as {
+      result: { structuredContent: { origin: string } };
+    };
+    expect(proxyJson.result.structuredContent.origin).toBe("http://127.0.0.1:8787");
+
+    // Positive control: normalized allowedOrigins entry passes
+    const allowedOk = await pinnedHandler(
+      new Request("http://internal.local/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://ui.example.com",
+        },
+        body: callToolBody,
+      }),
+    );
+    expect(allowedOk.status).toBe(200);
+
+    // Positive control: non-browser MCP client omitting Origin passes
+    const noOriginOk = await pinnedHandler(
+      new Request("http://internal.local/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: callToolBody,
+      }),
+    );
+    expect(noOriginOk.status).toBe(200);
+    expect(authCalls).toBe(3);
+    expect(toolCalls).toBe(3);
+
+    // 3. allowedOrigins-only (no canonicalAppUrl)
+    let allowedOnlyToolCalls = 0;
+    const allowedOnlyHandler = createMcpHandler({
+      serverInfo: { name: "allowed-only", version: "1.0.0" },
+      allowUnauthenticated: true,
+      allowedOrigins: ["https://console.example.com"],
+      tools: [
+        {
+          ...pingTool,
+          handler: (_args, ctx) => {
+            allowedOnlyToolCalls++;
+            return toolJson({ origin: ctx.origin });
+          },
+        },
+      ],
+    });
+
+    const rebindAllowedOnly = await allowedOnlyHandler(
+      new Request("http://rebind.attacker.example:8787/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://rebind.attacker.example:8787",
+        },
+        body: callToolBody,
+      }),
+    );
+    expect(rebindAllowedOnly.status).toBe(403);
+    expect(allowedOnlyToolCalls).toBe(0);
+
+    const allowedOnlyOk = await allowedOnlyHandler(
+      new Request("http://internal.local/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://console.example.com",
+        },
+        body: callToolBody,
+      }),
+    );
+    expect(allowedOnlyOk.status).toBe(200);
+    expect(allowedOnlyToolCalls).toBe(1);
+
+    // 4. Unpinned (neither canonicalAppUrl nor allowedOrigins): fails closed on ANY Origin header
+    let unpinnedToolCalls = 0;
+    const unpinnedHandler = createMcpHandler({
+      serverInfo: { name: "unpinned", version: "1.0.0" },
+      allowUnauthenticated: true,
+      tools: [
+        {
+          ...pingTool,
+          handler: (_args, ctx) => {
+            unpinnedToolCalls++;
+            return toolJson({ origin: ctx.origin });
+          },
+        },
+      ],
+    });
+
+    const rebindUnpinned = await unpinnedHandler(
+      new Request("http://rebind.attacker.example:8787/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://rebind.attacker.example:8787",
+        },
+        body: callToolBody,
+      }),
+    );
+    expect(rebindUnpinned.status).toBe(403);
+
+    const emptyOriginUnpinned = await unpinnedHandler(
+      new Request("http://127.0.0.1:8787/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "" },
+        body: callToolBody,
+      }),
+    );
+    expect(emptyOriginUnpinned.status).toBe(403);
+
+    const deleteRebind = await unpinnedHandler(
+      new Request("http://rebind.attacker.example:8787/mcp", {
+        method: "DELETE",
+        headers: { Origin: "http://rebind.attacker.example:8787" },
+      }),
+    );
+    expect(deleteRebind.status).toBe(403);
+    expect(unpinnedToolCalls).toBe(0);
+
+    // Non-browser client without Origin still succeeds and receives request URL origin in ctx.origin
+    const unpinnedNoOrigin = await unpinnedHandler(
+      new Request("http://127.0.0.1:8787/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: callToolBody,
+      }),
+    );
+    expect(unpinnedNoOrigin.status).toBe(200);
+    const unpinnedJson = (await unpinnedNoOrigin.json()) as {
+      result: { structuredContent: { origin: string } };
+    };
+    expect(unpinnedJson.result.structuredContent.origin).toBe("http://127.0.0.1:8787");
+    expect(unpinnedToolCalls).toBe(1);
+
+    // 5. Custom validateOrigin hook (receives empty Origin too) and explicit validateOrigin: false
+    const seenOrigins: string[] = [];
+    const customHookHandler = createMcpHandler({
+      serverInfo: { name: "custom-origin", version: "1.0.0" },
+      allowUnauthenticated: true,
+      validateOrigin: (origin) => {
+        seenOrigins.push(origin);
+        return origin === "https://custom.example";
+      },
+      tools: [pingTool],
+    });
+    expect(
+      (
+        await customHookHandler(
+          new Request("https://app.example.com/mcp", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Origin: "" },
+            body: callToolBody,
+          }),
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await customHookHandler(
+          new Request("https://app.example.com/mcp", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Origin: "https://custom.example" },
+            body: callToolBody,
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(seenOrigins).toEqual(["", "https://custom.example"]);
+
+    const disabledGuardHandler = createMcpHandler({
+      serverInfo: { name: "disabled-origin", version: "1.0.0" },
+      allowUnauthenticated: true,
+      validateOrigin: false,
+      tools: [pingTool],
+    });
+    expect(
+      (
+        await disabledGuardHandler(
+          new Request("http://rebind.attacker.example:8787/mcp", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: "http://rebind.attacker.example:8787",
+            },
+            body: callToolBody,
+          }),
+        )
+      ).status,
+    ).toBe(200);
+  });
+
   test("built dist/ modules share class identity (instanceof EdgeSqlError across /sqlite and /testing)", async () => {
     const distSqlite = await import("../dist/sqlite.js");
     const distTesting = await import("../dist/testing.js");
